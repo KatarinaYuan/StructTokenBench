@@ -193,6 +193,34 @@ which should result in the following file structure:
 │       │   └── casp14
 ```
 
+### Correct the InterPro labels before benchmarking
+
+The original BindInt, CatInt, Con and Rep files compare UniProt intervals to PDB
+author numbers directly ([issue #11](https://github.com/KatarinaYuan/StructTokenBench/issues/11)).
+Run this from the repository root after extracting the release:
+
+```bash
+interpro="$DIR/struct_token_bench_release_data/data/functional/local/interpro"
+wget -P "$interpro" https://ftp.ebi.ac.uk/pub/databases/msd/sifts/flatfiles/tsv/uniprot_segments_observed.tsv.gz
+python src/script/relabel_interpro.py "$interpro" --download-xml
+```
+
+The script uses the selected PDB chain and UniProt accession. It walks complete
+observed SIFTS segments in chain order, including insertion codes. Incomplete
+or ambiguous segments require residue-level SIFTS XML. The flag above downloads
+missing XML to `sifts_xml/` in the input directory. For offline use, keep the
+table and XML from the same release together and omit the flag. A raw structure
+build uses the same table and downloads missing XML as needed.
+
+The script reports counts per split. It excludes rows without a matching chain
+mapping or any observed positive residue, preserving the order and split of
+the remaining rows. Use `--dry-run` to inspect counts without writing datasets.
+The new structured files and token caches use the prefix
+`processed_structured_sifts_v1_`. Original files stay intact. To rebuild, use
+`--output-dir <new_data_path>/interpro` in a fresh directory and point
+`data.data_path` at its parent. Do not reuse token caches across SIFTS releases.
+
+Run the offline regression tests with `python -m unittest discover -s tests`.
 
 
 # StructTokenBench - Benchmarking

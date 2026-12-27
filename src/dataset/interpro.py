@@ -8,6 +8,7 @@ import torch
 import torch.distributed as dist
 
 from dataset.base import BaseDataset
+from interpro_sifts import PREFIX, Sifts
 from dataset.cath import CATHLabelMappingDataset
 from lxml import etree as ET
 import json
@@ -42,7 +43,7 @@ class InterProFunctionDataset(BaseDataset):
         return BaseDataset.__getitem__(self, index)
     
     def get_target_file_name(self,):
-        return os.path.join(self.data_path, f"interpro/processed_structured_{self.target_field}_{self.split}")
+        return os.path.join(self.data_path, f"interpro/{PREFIX}{self.target_field}_{self.split}")
     
     def parse_ipr2pdb(self, report_every_n=100000):
 
@@ -192,7 +193,10 @@ class InterProFunctionDataset(BaseDataset):
     
 
     def process_data_from_scratch(self, *args, **kwargs):
-        assert dist.get_world_size() == 1, "dataset not preprocessed and splitted, please not to use multi-GPU training"
+        legacy = os.path.join(self.data_path, f"interpro/processed_structured_{self.target_field}_{self.split}")
+        if os.path.exists(legacy):
+            raise RuntimeError("Migrate released InterPro labels with src/script/relabel_interpro.py first")
+        assert not dist.is_initialized() or dist.get_world_size() == 1, "dataset not preprocessed and splitted, please not to use multi-GPU training"
         
         self.extract_useful_features()
         self.associate_with_CATH_labels()
@@ -230,7 +234,10 @@ class InterProFunctionDataset(BaseDataset):
             "cnt_no_entity_key": 0
         }
         return cnt_stats
-        
+
+    def prepare_structure_loading(self):
+        self.sifts = Sifts(os.path.join(self.data_path, "interpro"), download_xml=True)
+
     def load_structure(self, idx, cnt_stats):
         """Given pdb_id, chain_id
         """
@@ -244,21 +251,12 @@ class InterProFunctionDataset(BaseDataset):
             cnt_stats["cnt_return_none"] += 1
             return self.NONE_RETURN_LOAD_STRUCTURE
 
-        # fragments indexed by uniprot
-        fragments = self.data[idx]["fragments"]
-        fragments = fragments.split("-")
-        L, R = eval(fragments[0]), eval(fragments[1])
-        # L and R are relative indices for entity_sequence
-
-        # get local labels for each residue
-        local_label = [0] * len(pdb_chain)
-        for i in range(len(pdb_chain)):
-            ri = pdb_chain.residue_index[i]
-            if ri >= L and ri <= R:
-                local_label[i] = 1
-
-        if sum(local_label) != R - L + 1 and sum(local_label) == 0:
+        local_label = self.sifts.label(self.data[idx], pdb_chain)
+        if local_label is None:
             cnt_stats["cnt_wrong_chain"] += 1
+            return self.NONE_RETURN_LOAD_STRUCTURE
+        if not any(local_label):
+            cnt_stats["cnt_no_aligned_regions"] += 1
             return self.NONE_RETURN_LOAD_STRUCTURE
 
         ret = {
