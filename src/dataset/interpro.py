@@ -8,8 +8,8 @@ import torch
 import torch.distributed as dist
 
 from dataset.base import BaseDataset
+from interpro_sifts import PREFIX, Sifts
 from dataset.cath import CATHLabelMappingDataset
-from dataset.sifts import SIFTSResidueMapping
 from lxml import etree as ET
 import json
 
@@ -22,8 +22,6 @@ class InterProFunctionDataset(BaseDataset):
     IPR_ENTRY_PROTEIN_COUNT_FILE = "./interpro/interpro.xml"
     IDMAPPING_PDB2UNIPROT_FILE = "./interpro/pdbtosp.txt"
     PROCESSED_DETAILED_ENTRY_FILE = "./interpro/InterPro_parsed_r7_nofilter.tsv"
-    # https://ftp.ebi.ac.uk/pub/databases/msd/sifts/flatfiles/tsv/uniprot_segments_observed.tsv.gz
-    SIFTS_SEGMENTS_FILE = "./interpro/uniprot_segments_observed.tsv.gz"
 
     FULL_FIELD_MAPPING = {
         "conservedsite_label": "Conserved_site",
@@ -45,7 +43,7 @@ class InterProFunctionDataset(BaseDataset):
         return BaseDataset.__getitem__(self, index)
     
     def get_target_file_name(self,):
-        return os.path.join(self.data_path, f"interpro/processed_structured_{self.target_field}_{self.split}")
+        return os.path.join(self.data_path, f"interpro/{PREFIX}{self.target_field}_{self.split}")
     
     def parse_ipr2pdb(self, report_every_n=100000):
 
@@ -195,7 +193,10 @@ class InterProFunctionDataset(BaseDataset):
     
 
     def process_data_from_scratch(self, *args, **kwargs):
-        assert dist.get_world_size() == 1, "dataset not preprocessed and splitted, please not to use multi-GPU training"
+        legacy = os.path.join(self.data_path, f"interpro/processed_structured_{self.target_field}_{self.split}")
+        if os.path.exists(legacy):
+            raise RuntimeError("Migrate released InterPro labels with src/script/relabel_interpro.py first")
+        assert not dist.is_initialized() or dist.get_world_size() == 1, "dataset not preprocessed and splitted, please not to use multi-GPU training"
         
         self.extract_useful_features()
         self.associate_with_CATH_labels()
@@ -235,9 +236,7 @@ class InterProFunctionDataset(BaseDataset):
         return cnt_stats
 
     def prepare_structure_loading(self):
-        # InterPro regions are UniProt positions; SIFTS places them on PDB residues
-        file = os.path.join(self.data_path, self.SIFTS_SEGMENTS_FILE)
-        self.sifts = SIFTSResidueMapping(file)
+        self.sifts = Sifts(os.path.join(self.data_path, "interpro"), download_xml=True)
 
     def load_structure(self, idx, cnt_stats):
         """Given pdb_id, chain_id
@@ -252,27 +251,11 @@ class InterProFunctionDataset(BaseDataset):
             cnt_stats["cnt_return_none"] += 1
             return self.NONE_RETURN_LOAD_STRUCTURE
 
-        # fragments indexed by uniprot
-        fragments = self.data[idx]["fragments"]
-        fragments = fragments.split("-")
-        L, R = int(fragments[0]), int(fragments[1])
-
-        # L and R are UniProt positions, while pdb_chain.residue_index holds PDB
-        # author residue numbers, which often differ (missing initiator Met,
-        # signal peptides, construct offsets, insertion codes). Map every residue
-        # to its UniProt position through SIFTS before labelling.
-        uniprot_positions = self.sifts.uniprot_positions(
-            pdb_chain, pdb_id, chain_id, self.data[idx]["uniprot_id"])
-        if uniprot_positions is None:
-            # the chain picked through CATH is not this UniProt protein
+        local_label = self.sifts.label(self.data[idx], pdb_chain)
+        if local_label is None:
             cnt_stats["cnt_wrong_chain"] += 1
             return self.NONE_RETURN_LOAD_STRUCTURE
-
-        # get local labels for each residue
-        local_label = self.sifts.region_label(uniprot_positions, L, R)
-
-        if sum(local_label) == 0:
-            # none of the region's residues is resolved in this structure
+        if not any(local_label):
             cnt_stats["cnt_no_aligned_regions"] += 1
             return self.NONE_RETURN_LOAD_STRUCTURE
 
